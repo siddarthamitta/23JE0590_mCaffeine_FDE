@@ -10,6 +10,12 @@ const healthTimeoutMs = 3000;
 const sessionCookieName = 'po_session';
 const sessionAlgorithm = 'HS256';
 const sessionLifetimeSeconds = 15 * 60;
+const sessionCookieOptions = {
+  httpOnly: true,
+  secure: process.env.NODE_ENV === 'production',
+  sameSite: 'lax',
+  path: '/api',
+};
 const userIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const databaseUrl = process.env.DATABASE_URL?.trim();
 const jwtSecret = process.env.JWT_SECRET;
@@ -102,10 +108,7 @@ app.post(
       });
 
       res.cookie(sessionCookieName, token, {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-        sameSite: 'lax',
-        path: '/api',
+        ...sessionCookieOptions,
         maxAge: sessionLifetimeSeconds * 1000,
       });
       return res.status(200).json({ username: user.username });
@@ -115,6 +118,11 @@ app.post(
     }
   },
 );
+
+app.post('/api/auth/logout', (_req, res) => {
+  res.clearCookie(sessionCookieName, sessionCookieOptions);
+  return res.status(204).end();
+});
 
 app.get('/api/auth/me', async (req, res) => {
   res.set('Cache-Control', 'no-store');
