@@ -1,4 +1,5 @@
 import bcrypt from 'bcryptjs';
+import { parse as parseCookies } from 'cookie';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import { Pool } from 'pg';
@@ -6,7 +7,10 @@ import { Pool } from 'pg';
 const app = express();
 const port = Number(process.env.PORT || 3000);
 const healthTimeoutMs = 3000;
+const sessionCookieName = 'po_session';
+const sessionAlgorithm = 'HS256';
 const sessionLifetimeSeconds = 15 * 60;
+const userIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const databaseUrl = process.env.DATABASE_URL?.trim();
 const jwtSecret = process.env.JWT_SECRET;
 const pool = databaseUrl
@@ -92,12 +96,12 @@ app.post(
       }
 
       const token = jwt.sign({}, jwtSecret, {
-        algorithm: 'HS256',
+        algorithm: sessionAlgorithm,
         subject: user.id,
         expiresIn: sessionLifetimeSeconds,
       });
 
-      res.cookie('po_session', token, {
+      res.cookie(sessionCookieName, token, {
         httpOnly: true,
         secure: process.env.NODE_ENV === 'production',
         sameSite: 'lax',
@@ -111,6 +115,52 @@ app.post(
     }
   },
 );
+
+app.get('/api/auth/me', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const unauthorized = { error: 'Unauthorized' };
+  const token = parseCookies(req.get('cookie') ?? '')[sessionCookieName];
+
+  if (!token || !jwtSecret?.trim()) {
+    return res.status(401).json(unauthorized);
+  }
+
+  let claims;
+  try {
+    claims = jwt.verify(token, jwtSecret, { algorithms: [sessionAlgorithm] });
+  } catch {
+    return res.status(401).json(unauthorized);
+  }
+
+  if (!Number.isFinite(claims?.exp) || typeof claims.sub !== 'string' || !userIdPattern.test(claims.sub)) {
+    return res.status(401).json(unauthorized);
+  }
+
+  try {
+    if (!pool) {
+      throw new Error('DATABASE_URL is missing');
+    }
+
+    const { rows } = await pool.query(
+      `SELECT u.username, ARRAY(
+         SELECT r.role FROM app.user_roles AS r WHERE r.user_id = u.id ORDER BY r.role
+       ) AS roles
+       FROM app.users AS u
+       WHERE u.id = $1`,
+      [claims.sub],
+    );
+    const user = rows[0];
+
+    if (!user) {
+      return res.status(401).json(unauthorized);
+    }
+
+    return res.status(200).json(user);
+  } catch (error) {
+    logError('Session lookup failed', error);
+    return res.status(503).json({ error: 'Session lookup unavailable' });
+  }
+});
 
 const server = app.listen(port, '0.0.0.0');
 
