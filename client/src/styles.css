@@ -258,15 +258,14 @@ tbody tr:last-child td {
   gap: 0.75rem;
 }
 
-.po-link, .back-link, .remove-item {
+.po-link, .back-link {
   padding: 0;
   border: 0;
   background: none;
   color: var(--focus);
   font-weight: 650;
   text-align: left;
-  text-decoration: underline;
-  text-underline-offset: 0.18em;
+  text-decoration: none;
 }
 
 .po-link {
@@ -376,9 +375,19 @@ tbody tr:last-child td {
 }
 
 .remove-item {
-  min-height: 2.5rem;
+  display: inline-grid;
+  width: 2.5rem;
+  height: 2.5rem;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 0.45rem;
+  background: transparent;
   color: #8c352d;
-  font-size: 0.85rem;
+}
+
+.remove-item:enabled:hover {
+  background: #f9eae7;
 }
 
 .editor-empty {
@@ -498,6 +507,51 @@ tbody tr:last-child td {
 
 .save-feedback {
   color: #285435;
+}
+
+.review-feedback {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.7rem;
+  margin-top: 0.9rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid;
+  border-radius: 0.55rem;
+}
+
+.review-feedback-icon {
+  display: grid;
+  flex: 0 0 1.35rem;
+  height: 1.35rem;
+  place-items: center;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  font-size: 0.85rem;
+  font-weight: 750;
+  line-height: 1;
+}
+
+.review-feedback p {
+  margin-top: 0.25rem;
+  font-size: 0.9rem;
+}
+
+.review-feedback--success {
+  border-color: #aecdb7;
+  background: #eaf5ed;
+  color: #235337;
+}
+
+.review-feedback--warning {
+  border-color: #e4cba1;
+  background: #fbf1dc;
+  color: #684715;
+}
+
+.review-feedback--error {
+  border-color: #d79a90;
+  background: #f9eae7;
+  color: #7e3028;
 }
 
 .history-list {

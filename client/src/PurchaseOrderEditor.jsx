@@ -6,6 +6,7 @@ import { ActionHistory, PurchaseOrderFields } from './PurchaseOrderDetails.jsx';
 import { buildPoPatch, emptyLineItem, encodePoForm, formFromPo, pdfSuggestionsForForm } from './purchaseOrderForm.js';
 
 const noItemsWarning = 'Line items not checked';
+const reviewIcons = { success: '✓', warning: '!', error: '!' };
 
 export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) {
   const path = `/api/pos/${encodeURIComponent(poId)}`;
@@ -17,6 +18,7 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
   const [warnings, setWarnings] = useState([]);
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
+  const [review, setReview] = useState(null);
   const [autofillNotice, setAutofillNotice] = useState(null);
   const nextItemKey = useRef(0);
 
@@ -49,6 +51,7 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
       Object.entries(current).filter(([key]) => !key.startsWith(clearErrorsAt)),
     ));
     setFeedback('');
+    setReview(null);
   }
 
   function addItem() {
@@ -112,20 +115,31 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
     const { fields, fieldErrors: formatErrors } = encodePoForm(candidate);
     setError('');
     setFeedback('');
+    setReview(null);
     try {
       const result = await requestJson(`${path}/check`, { method: 'POST', json: fields });
       const issues = { ...result.field_errors, ...formatErrors };
       setFieldErrors(issues);
       setWarnings(result.warnings);
-      if (Object.keys(issues).length) setError('Check the highlighted fields.');
-      else setFeedback('Details checked.');
+      const [firstIssue] = Object.values(issues);
+      if (firstIssue) {
+        setReview({
+          tone: 'error',
+          title: 'Review the highlighted fields',
+          message: issues.document_total_paise ?? firstIssue,
+        });
+      } else if (result.warnings.length) {
+        setReview({ tone: 'warning', title: 'Header checks passed', message: result.warnings.join('. ') });
+      } else {
+        setReview({ tone: 'success', title: 'All checks passed' });
+      }
     } catch (requestError) {
       if (requestError.status === 401) {
         onSessionExpired();
         return;
       }
       setFieldErrors((current) => ({ ...current, ...formatErrors }));
-      setError(requestError.message);
+      setReview({ tone: 'error', title: 'Could not check details', message: requestError.message });
     }
   }
 
@@ -143,6 +157,7 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
     if (!editable || !po.has_pdf || working) return;
     setWorking('autofill');
     setAutofillNotice(null);
+    setReview(null);
     try {
       const result = await requestJson(`${path}/autofill`, { method: 'POST' });
       if (result.extraction_method === 'manual') {
@@ -186,6 +201,7 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
     const draft = buildPoPatch(form, formFromPo(po));
     setError('');
     setFeedback('');
+    setReview(null);
     if (Object.keys(draft.fieldErrors).length) {
       setFieldErrors((current) => ({ ...current, ...draft.fieldErrors }));
       setError('Check the highlighted fields.');
@@ -260,7 +276,7 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
         <p className="orders-panel panel-message" role="status">Loading purchase order…</p>
       ) : (
         <>
-          {visibleWarnings.length > 0 && (
+          {review?.tone !== 'warning' && visibleWarnings.length > 0 && (
             <ul className="editor-warnings" aria-label="PO warnings">
               {visibleWarnings.map((warning) => <li key={warning}>{warning}</li>)}
             </ul>
@@ -301,6 +317,15 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
 
               {error && <p className="form-error editor-feedback" role="alert">{error}</p>}
               {feedback && <p className="editor-feedback save-feedback" role="status">{feedback}</p>}
+              {review && (
+                <div className={`review-feedback review-feedback--${review.tone}`} role={review.tone === 'error' ? 'alert' : 'status'}>
+                  <span className="review-feedback-icon" aria-hidden="true">{reviewIcons[review.tone]}</span>
+                  <div>
+                    <strong>{review.title}</strong>
+                    {review.message && <p>{review.message}</p>}
+                  </div>
+                </div>
+              )}
               {editable && (
                 <div className="editor-actions">
                   <button className="button-secondary" type="button" onClick={checkDetails}>
