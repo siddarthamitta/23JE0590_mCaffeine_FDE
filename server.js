@@ -184,6 +184,13 @@ function requireCreator(req, res, next) {
   return next();
 }
 
+function requireApprover(req, res, next) {
+  if (!req.user.roles.includes('APPROVER')) {
+    return res.status(403).json({ error: 'Approver role required' });
+  }
+  return next();
+}
+
 function normalizeOptionalField(value) {
   return typeof value === 'string' ? value.trim() || null : value ?? null;
 }
@@ -404,7 +411,7 @@ function validatePoForSubmission(po) {
 const poColumns = `id, status, po_number, to_char(po_date, 'YYYY-MM-DD') AS po_date,
   vendor_name, document_total_paise::text AS document_total_paise, created_at`;
 
-const poDetailQuery = `SELECT ${poColumns}, COALESCE((
+const poItemsColumn = `COALESCE((
     SELECT jsonb_agg(jsonb_build_object(
       'line_number', item.line_number,
       'sku', item.sku,
@@ -415,9 +422,48 @@ const poDetailQuery = `SELECT ${poColumns}, COALESCE((
     ) ORDER BY item.line_number)
     FROM app.po_items AS item
     WHERE item.po_id = po.id
-  ), '[]'::jsonb) AS items
+  ), '[]'::jsonb) AS items`;
+
+const poHistoryColumn = `COALESCE((
+    SELECT jsonb_agg(jsonb_build_object(
+      'id', entry.id::text,
+      'action', entry.action,
+      'actor_id', entry.actor_id,
+      'actor_username', actor.username,
+      'acted_at', entry.acted_at,
+      'remark', entry.remark
+    ) ORDER BY entry.id)
+    FROM app.po_actions AS entry
+    JOIN app.users AS actor ON actor.id = entry.actor_id
+    WHERE entry.po_id = po.id
+  ), '[]'::jsonb) AS history`;
+
+const poDetailQuery = `SELECT ${poColumns}, ${poItemsColumn}
   FROM app.purchase_orders AS po
   WHERE po.id = $1 AND po.created_by = $2`;
+
+const poDetailColumns = `${poColumns}, ${poItemsColumn}, ${poHistoryColumn}`;
+const poCreatorColumn = `(
+    SELECT creator.username FROM app.users AS creator WHERE creator.id = po.created_by
+  ) AS creator_username`;
+
+async function sendPoDetail(res, poId, query, parameters = []) {
+  const notFound = { error: 'PO not found' };
+  if (!uuidPattern.test(poId)) {
+    return res.status(404).json(notFound);
+  }
+
+  try {
+    const { rows: [po] } = await pool.query(query, [poId, ...parameters]);
+    if (!po) {
+      return res.status(404).json(notFound);
+    }
+    return res.status(200).json(po);
+  } catch (error) {
+    logError('PO lookup failed', error);
+    return res.status(503).json({ error: 'PO lookup unavailable' });
+  }
+}
 
 const poRouter = express.Router();
 poRouter.use(requireAuth, requireCreator);
@@ -458,22 +504,15 @@ poRouter.get('/', async (req, res) => {
   }
 });
 
-poRouter.get('/:id', async (req, res) => {
-  const notFound = { error: 'PO not found' };
-  if (!uuidPattern.test(req.params.id)) {
-    return res.status(404).json(notFound);
-  }
-
-  try {
-    const { rows } = await pool.query(poDetailQuery, [req.params.id, req.user.id]);
-    if (!rows[0]) {
-      return res.status(404).json(notFound);
-    }
-    return res.status(200).json(rows[0]);
-  } catch (error) {
-    logError('PO lookup failed', error);
-    return res.status(503).json({ error: 'PO lookup unavailable' });
-  }
+poRouter.get('/:id', (req, res) => {
+  return sendPoDetail(
+    res,
+    req.params.id,
+    `SELECT ${poDetailColumns}
+     FROM app.purchase_orders AS po
+     WHERE po.id = $1 AND po.created_by = $2`,
+    [req.user.id],
+  );
 });
 
 poRouter.patch(
@@ -568,6 +607,36 @@ poRouter.post('/:id/submit', async (req, res) => {
 });
 
 app.use('/api/pos', poRouter);
+
+const approvalsRouter = express.Router();
+approvalsRouter.use(requireAuth, requireApprover);
+
+approvalsRouter.get('/', async (_req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT ${poColumns}, ${poCreatorColumn}
+       FROM app.purchase_orders AS po
+       WHERE po.status = 'SUBMITTED'
+       ORDER BY po.created_at, po.id`,
+    );
+    return res.status(200).json(rows);
+  } catch (error) {
+    logError('Approval queue lookup failed', error);
+    return res.status(503).json({ error: 'Approval queue unavailable' });
+  }
+});
+
+approvalsRouter.get('/:id', (req, res) => {
+  return sendPoDetail(
+    res,
+    req.params.id,
+    `SELECT ${poDetailColumns}, ${poCreatorColumn}
+     FROM app.purchase_orders AS po
+     WHERE po.id = $1 AND po.status = 'SUBMITTED'`,
+  );
+});
+
+app.use('/api/approvals', approvalsRouter);
 
 const server = app.listen(port, '0.0.0.0');
 
