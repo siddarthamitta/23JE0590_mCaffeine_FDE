@@ -16,7 +16,7 @@ const sessionCookieOptions = {
   sameSite: 'lax',
   path: '/api',
 };
-const userIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const databaseUrl = process.env.DATABASE_URL?.trim();
 const jwtSecret = process.env.JWT_SECRET;
 const pool = databaseUrl
@@ -124,7 +124,7 @@ app.post('/api/auth/logout', (_req, res) => {
   return res.status(204).end();
 });
 
-app.get('/api/auth/me', async (req, res) => {
+async function requireAuth(req, res, next) {
   res.set('Cache-Control', 'no-store');
   const unauthorized = { error: 'Unauthorized' };
   const token = parseCookies(req.get('cookie') ?? '')[sessionCookieName];
@@ -140,7 +140,7 @@ app.get('/api/auth/me', async (req, res) => {
     return res.status(401).json(unauthorized);
   }
 
-  if (!Number.isFinite(claims?.exp) || typeof claims.sub !== 'string' || !userIdPattern.test(claims.sub)) {
+  if (!Number.isFinite(claims?.exp) || typeof claims.sub !== 'string' || !uuidPattern.test(claims.sub)) {
     return res.status(401).json(unauthorized);
   }
 
@@ -150,7 +150,7 @@ app.get('/api/auth/me', async (req, res) => {
     }
 
     const { rows } = await pool.query(
-      `SELECT u.username, ARRAY(
+      `SELECT u.id, u.username, ARRAY(
          SELECT r.role FROM app.user_roles AS r WHERE r.user_id = u.id ORDER BY r.role
        ) AS roles
        FROM app.users AS u
@@ -163,12 +163,132 @@ app.get('/api/auth/me', async (req, res) => {
       return res.status(401).json(unauthorized);
     }
 
-    return res.status(200).json(user);
+    req.user = user;
   } catch (error) {
     logError('Session lookup failed', error);
     return res.status(503).json({ error: 'Session lookup unavailable' });
   }
+
+  return next();
+}
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  const { username, roles } = req.user;
+  return res.status(200).json({ username, roles });
 });
+
+function requireCreator(req, res, next) {
+  if (!req.user.roles.includes('CREATOR')) {
+    return res.status(403).json({ error: 'Creator role required' });
+  }
+  return next();
+}
+
+function normalizeOptionalField(value) {
+  return typeof value === 'string' ? value.trim() || null : value ?? null;
+}
+
+const poColumns = `id, status, po_number, to_char(po_date, 'YYYY-MM-DD') AS po_date,
+  vendor_name, document_total_paise::text AS document_total_paise, created_at`;
+
+const poRouter = express.Router();
+poRouter.use(requireAuth, requireCreator);
+
+poRouter.post(
+  '/',
+  express.json({ limit: '4kb' }),
+  (error, _req, res, _next) => {
+    return res.status(error.status ?? 400).json({ error: 'Invalid draft request' });
+  },
+  async (req, res) => {
+    if (req.body === undefined && req.get('content-length') !== '0' && req.is('application/json') === false) {
+      return res.status(415).json({ error: 'Draft fields must be sent as JSON' });
+    }
+    if (Array.isArray(req.body)) {
+      return res.status(400).json({ error: 'Draft fields must be a JSON object' });
+    }
+
+    const body = req.body ?? {};
+    const poNumber = normalizeOptionalField(body.po_number);
+    const poDate = normalizeOptionalField(body.po_date);
+    const vendorName = normalizeOptionalField(body.vendor_name);
+    const totalPaise = normalizeOptionalField(body.document_total_paise);
+
+    if ([poNumber, vendorName].some((value) => value !== null && typeof value !== 'string')) {
+      return res.status(400).json({ error: 'po_number and vendor_name must be text when supplied' });
+    }
+    if (poDate !== null && (typeof poDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(poDate))) {
+      return res.status(400).json({ error: 'po_date must use YYYY-MM-DD' });
+    }
+    if (
+      totalPaise !== null &&
+      !Number.isSafeInteger(totalPaise) &&
+      !(typeof totalPaise === 'string' && /^-?\d+$/.test(totalPaise))
+    ) {
+      return res.status(400).json({ error: 'document_total_paise must be a whole number of paise' });
+    }
+
+    try {
+      const { rows } = await pool.query(
+        `INSERT INTO app.purchase_orders (created_by, po_number, po_date, vendor_name, document_total_paise)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING ${poColumns}`,
+        [req.user.id, poNumber?.toUpperCase() ?? null, poDate, vendorName, totalPaise],
+      );
+      return res.status(201).json(rows[0]);
+    } catch (error) {
+      if (error.code === '23505' && error.constraint === 'purchase_orders_po_number_key') {
+        return res.status(409).json({ error: 'PO number already exists' });
+      }
+      if (error.code?.startsWith('22') || error.constraint === 'purchase_orders_po_number_format') {
+        return res.status(400).json({ error: 'Invalid draft fields' });
+      }
+      logError('Draft creation failed', error);
+      return res.status(503).json({ error: 'Draft creation unavailable' });
+    }
+  },
+);
+
+poRouter.get('/', async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT ${poColumns}
+       FROM app.purchase_orders
+       WHERE created_by = $1
+       ORDER BY created_at DESC, id`,
+      [req.user.id],
+    );
+    return res.status(200).json(rows);
+  } catch (error) {
+    logError('PO list failed', error);
+    return res.status(503).json({ error: 'PO list unavailable' });
+  }
+});
+
+poRouter.get('/:id', async (req, res) => {
+  const notFound = { error: 'PO not found' };
+  if (!uuidPattern.test(req.params.id)) {
+    return res.status(404).json(notFound);
+  }
+
+  try {
+    const { rows } = await pool.query(
+      `SELECT ${poColumns}
+       FROM app.purchase_orders
+       WHERE id = $1 AND created_by = $2`,
+      [req.params.id, req.user.id],
+    );
+    if (!rows[0]) {
+      return res.status(404).json(notFound);
+    }
+    return res.status(200).json(rows[0]);
+  } catch (error) {
+    logError('PO lookup failed', error);
+    return res.status(503).json({ error: 'PO lookup unavailable' });
+  }
+});
+
+app.use('/api/pos', poRouter);
 
 const server = app.listen(port, '0.0.0.0');
 
