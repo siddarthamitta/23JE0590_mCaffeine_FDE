@@ -636,6 +636,66 @@ approvalsRouter.get('/:id', (req, res) => {
   );
 });
 
+async function decidePo(req, res, action) {
+  const poId = req.params.id;
+  if (!uuidPattern.test(poId)) {
+    return res.status(404).json({ error: 'PO not found' });
+  }
+
+  try {
+    const decision = await runPoTransaction(async (client) => {
+      const { rows: [po] } = await client.query(
+        `SELECT created_by, status FROM app.purchase_orders
+         WHERE id = $1
+         FOR UPDATE`,
+        [poId],
+      );
+      if (!po) {
+        throw new PoRequestError(404, 'PO not found');
+      }
+      if (po.created_by === req.user.id) {
+        throw new PoRequestError(403, 'You cannot decide a PO you created');
+      }
+      if (po.status !== 'SUBMITTED') {
+        throw new PoRequestError(409, 'Only submitted POs can be decided');
+      }
+
+      const isRejection = action === 'REJECT';
+      const remark = isRejection ? normalizeOptionalField(req.body?.reason) : null;
+      if (isRejection && (typeof remark !== 'string' || remark.includes('\0'))) {
+        throw new PoRequestError(400, 'Rejection reason must be nonblank text');
+      }
+
+      const { rows: [updatedPo] } = await client.query(
+        `UPDATE app.purchase_orders SET status = $2
+         WHERE id = $1
+         RETURNING id, status`,
+        [poId, isRejection ? 'REJECTED' : 'APPROVED'],
+      );
+      await client.query(
+        `INSERT INTO app.po_actions (po_id, actor_id, action, remark)
+         VALUES ($1, $2, $3, $4)`,
+        [poId, req.user.id, action, remark],
+      );
+      return updatedPo;
+    });
+    return res.status(200).json(decision);
+  } catch (error) {
+    return sendPoWriteError(res, error, 'PO decision');
+  }
+}
+
+approvalsRouter.post('/:id/approve', (req, res) => decidePo(req, res, 'APPROVE'));
+
+approvalsRouter.post(
+  '/:id/reject',
+  express.json({ limit: '4kb' }),
+  (error, _req, res, _next) => {
+    return res.status(error.status ?? 400).json({ error: 'Invalid rejection request' });
+  },
+  (req, res) => decidePo(req, res, 'REJECT'),
+);
+
 app.use('/api/approvals', approvalsRouter);
 
 const server = app.listen(port, '0.0.0.0');
