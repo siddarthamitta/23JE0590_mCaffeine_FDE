@@ -454,8 +454,34 @@ tbody tr:last-child td {
   margin-top: 0.95rem;
 }
 
-.pdf-upload input {
-  max-width: 100%;
+.pdf-file-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.pdf-file-name {
+  min-width: 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.pdf-extraction {
+  margin-top: 0.6rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.pdf-extraction strong {
+  margin-left: 0.35rem;
+  color: var(--coffee);
+}
+
+.pdf-autofill {
+  margin-top: 0.9rem;
 }
 
 .editor-warnings, .editor-feedback {

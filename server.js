@@ -5,6 +5,7 @@ import { parse as parseCookies } from 'cookie';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import { Pool } from 'pg';
+import { extractPurchaseOrder } from './pdfAutofill.js';
 import { getPrivatePdfBucket, isValidPdf, maxPdfBytes } from './pdfStorage.js';
 
 const app = express();
@@ -362,11 +363,11 @@ function withinTolerance(actual, expected, tolerance) {
 }
 
 function quantityInThousandths(value) {
-  const [whole, fraction = ''] = value.split('.');
+  const [whole, fraction = ''] = String(value).split('.');
   return BigInt(whole + fraction.padEnd(3, '0'));
 }
 
-function validatePoForSubmission(po) {
+function checkPoDetails(po) {
   const fieldErrors = {};
   const warnings = po.items.length ? [] : ['Line items not checked'];
 
@@ -414,14 +415,11 @@ function validatePoForSubmission(po) {
     fieldErrors.document_total_paise = 'Document total must match the sum of line totals within ₹1';
   }
 
-  if (Object.keys(fieldErrors).length) {
-    throw new PoRequestError(422, 'PO validation failed', { field_errors: fieldErrors, warnings });
-  }
-  return warnings;
+  return { field_errors: fieldErrors, warnings };
 }
 
 const poColumns = `id, status, po_number, to_char(po_date, 'YYYY-MM-DD') AS po_date,
-  vendor_name, document_total_paise::text AS document_total_paise, created_at`;
+  vendor_name, document_total_paise::text AS document_total_paise, extraction_method, created_at`;
 
 const poItemsColumn = `COALESCE((
     SELECT jsonb_agg(jsonb_build_object(
@@ -512,6 +510,22 @@ async function removePdfObject(bucket, key) {
   }
 }
 
+function readPdfFilename(req) {
+  const header = req.get('X-PDF-Filename');
+  if (!header) return null;
+
+  let filename;
+  try {
+    filename = decodeURIComponent(header);
+  } catch {
+    throw new PoRequestError(400, 'Invalid PDF filename');
+  }
+  if (filename.includes('\0')) {
+    throw new PoRequestError(400, 'Invalid PDF filename');
+  }
+  return filename || null;
+}
+
 const poRouter = express.Router();
 poRouter.use(requireAuth, requireCreator);
 
@@ -555,7 +569,7 @@ poRouter.get('/:id', (req, res) => {
   return sendPoDetail(
     res,
     req.params.id,
-    `SELECT ${poDetailColumns}
+    `SELECT ${poDetailColumns}, po.pdf_original_filename
      FROM app.purchase_orders AS po
      WHERE ${ownedPoWhere}`,
     [req.user.id],
@@ -575,11 +589,21 @@ poRouter.patch(
     const ownedPo = [poId, req.user.id];
     try {
       const savedPo = await runPoTransaction(async (client) => {
-        const { status: currentStatus } = await lockEditablePo(client, ownedPo);
+        const { status: currentStatus, pdf_object_key: pdfKey } = await lockEditablePo(client, ownedPo);
         const body = readPoBody(req);
         const header = normalizePoHeader(body);
         if (currentStatus === 'REJECTED' && Object.hasOwn(body, 'po_number') && header.po_number === null) {
           throw new PoRequestError(400, 'A rejected PO must have a PO number');
+        }
+        if (Object.hasOwn(body, 'extraction_method')) {
+          const method = body.extraction_method;
+          if (method !== 'manual' && method !== 'text_layer') {
+            throw new PoRequestError(400, 'Unknown extraction method');
+          }
+          if (method === 'text_layer' && !pdfKey) {
+            throw new PoRequestError(400, 'Attach a PDF before saving text-layer autofill');
+          }
+          header.extraction_method = method;
         }
         const items = Object.hasOwn(body, 'items') ? normalizePoItems(body.items) : null;
         const headerUpdates = Object.entries(header).filter(([field]) => Object.hasOwn(body, field));
@@ -619,6 +643,28 @@ poRouter.patch(
   },
 );
 
+poRouter.post(
+  '/:id/check',
+  express.json({ limit: '100kb' }),
+  handlePoJsonError,
+  async (req, res) => {
+    const poId = req.params.id;
+    if (!uuidPattern.test(poId)) {
+      return res.status(404).json({ error: 'PO not found' });
+    }
+
+    try {
+      requireEditablePo(await readOwnedPo(pool, [poId, req.user.id]));
+      const body = readPoBody(req);
+      const header = normalizePoHeader(body);
+      const items = Object.hasOwn(body, 'items') ? normalizePoItems(body.items) : [];
+      return res.status(200).json(checkPoDetails({ ...header, items }));
+    } catch (error) {
+      return sendPoWriteError(res, error, 'PO details check');
+    }
+  },
+);
+
 poRouter.post('/:id/submit', async (req, res) => {
   const poId = req.params.id;
   if (!uuidPattern.test(poId)) {
@@ -631,7 +677,10 @@ poRouter.post('/:id/submit', async (req, res) => {
       const { status: previousStatus } = await lockEditablePo(client, ownedPo);
       // Read after locking to see any changes committed by an edit we waited for.
       const { rows: [po] } = await client.query(poDetailQuery, ownedPo);
-      const warnings = validatePoForSubmission(po);
+      const check = checkPoDetails(po);
+      if (Object.keys(check.field_errors).length) {
+        throw new PoRequestError(422, 'PO validation failed', check);
+      }
       const action = previousStatus === 'DRAFT' ? 'SUBMIT' : 'RESUBMIT';
 
       await client.query(
@@ -645,7 +694,7 @@ poRouter.post('/:id/submit', async (req, res) => {
         [poId, req.user.id, action],
       );
 
-      return { ...po, status: 'SUBMITTED', warnings };
+      return { ...po, status: 'SUBMITTED', warnings: check.warnings };
     });
     return res.status(200).json(submittedPo);
   } catch (error) {
@@ -655,6 +704,37 @@ poRouter.post('/:id/submit', async (req, res) => {
 
 poRouter.get('/:id/pdf', (req, res) => {
   return sendOriginalPdf(res, req.params.id, ownedPoWhere, [req.user.id]);
+});
+
+poRouter.post('/:id/autofill', async (req, res) => {
+  const poId = req.params.id;
+  if (!uuidPattern.test(poId)) {
+    return res.status(404).json({ error: 'PO not found' });
+  }
+
+  const ownedPo = [poId, req.user.id];
+  try {
+    const po = requireEditablePo(await readOwnedPo(pool, ownedPo));
+    if (!po.pdf_object_key) {
+      throw new PoRequestError(404, 'Attach a PDF before using autofill');
+    }
+
+    const bucket = await getPrivatePdfBucket();
+    const { data, error } = await bucket.download(po.pdf_object_key);
+    if (error) throw error;
+    if (data.size > maxPdfBytes) {
+      throw new PoRequestError(413, 'PDF must be 5 MB or smaller');
+    }
+
+    const result = await extractPurchaseOrder(new Uint8Array(await data.arrayBuffer()));
+    const currentPo = requireEditablePo(await readOwnedPo(pool, ownedPo));
+    if (currentPo.pdf_object_key !== po.pdf_object_key) {
+      throw new PoRequestError(409, 'The attached PDF changed. Run autofill again.');
+    }
+    return res.status(200).json(result);
+  } catch (error) {
+    return sendPoWriteError(res, error, 'PDF autofill');
+  }
 });
 
 poRouter.put(
@@ -678,12 +758,14 @@ poRouter.put(
     let uploaded = false;
     let readyToCommit = false;
     let previousKey;
+    let filename = null;
 
     try {
       requireEditablePo(await readOwnedPo(pool, ownedPo));
       if (!Buffer.isBuffer(req.body) || !(await isValidPdf(req.body))) {
         throw new PoRequestError(400, 'Upload a valid PDF');
       }
+      filename = readPdfFilename(req);
 
       bucket = await getPrivatePdfBucket();
       const { error } = await bucket.upload(objectKey, req.body, {
@@ -698,9 +780,9 @@ poRouter.put(
         const po = await lockEditablePo(client, ownedPo);
         previousKey = po.pdf_object_key;
         await client.query(
-          `UPDATE app.purchase_orders SET pdf_object_key = $3
+          `UPDATE app.purchase_orders SET pdf_object_key = $3, pdf_original_filename = $4
            WHERE id = $1 AND created_by = $2`,
-          [...ownedPo, objectKey],
+          [...ownedPo, objectKey, filename],
         );
         readyToCommit = true;
       });
@@ -716,7 +798,7 @@ poRouter.put(
         }
         if (currentPo?.pdf_object_key === objectKey) {
           if (previousKey?.startsWith(folder)) await removePdfObject(bucket, previousKey);
-          return res.status(200).json({ has_pdf: true });
+          return res.status(200).json({ has_pdf: true, pdf_original_filename: filename });
         }
       }
 
@@ -725,7 +807,7 @@ poRouter.put(
     }
 
     if (previousKey?.startsWith(folder)) await removePdfObject(bucket, previousKey);
-    return res.status(200).json({ has_pdf: true });
+    return res.status(200).json({ has_pdf: true, pdf_original_filename: filename });
   },
 );
 

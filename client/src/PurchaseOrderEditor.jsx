@@ -3,7 +3,9 @@ import { requestJson } from './api.js';
 import { OriginalPdf, PdfUpload } from './OriginalPdf.jsx';
 import PoStatus from './PoStatus.jsx';
 import { ActionHistory, PurchaseOrderFields } from './PurchaseOrderDetails.jsx';
-import { buildPoPatch, emptyLineItem, formFromPo } from './purchaseOrderForm.js';
+import { buildPoPatch, emptyLineItem, encodePoForm, formFromPo, pdfSuggestionsForForm } from './purchaseOrderForm.js';
+
+const noItemsWarning = 'Line items not checked';
 
 export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) {
   const path = `/api/pos/${encodeURIComponent(poId)}`;
@@ -15,6 +17,7 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
   const [warnings, setWarnings] = useState([]);
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
+  const [autofillNotice, setAutofillNotice] = useState(null);
   const nextItemKey = useRef(0);
 
   useEffect(() => {
@@ -36,9 +39,9 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
   const form = record?.form;
   const editable = po?.status === 'DRAFT' || po?.status === 'REJECTED';
   const isResubmission = po?.status === 'REJECTED';
-  const visibleWarnings = warnings.length || !po || editable || po.items.length
-    ? warnings
-    : ['Line items not checked'];
+  const visibleWarnings = form?.items.length === 0 && !warnings.includes(noItemsWarning)
+    ? [...warnings, noItemsWarning]
+    : warnings;
 
   function updateForm(update, clearErrorsAt) {
     setRecord((current) => ({ ...current, form: update(current.form) }));
@@ -82,16 +85,97 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
     try {
       const attachment = await requestJson(`${path}/pdf`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/pdf' },
+        headers: {
+          'Content-Type': 'application/pdf',
+          'X-PDF-Filename': encodeURIComponent(file.name),
+        },
         body: file,
       });
       setRecord((current) => ({
         ...current,
-        po: { ...current.po, has_pdf: attachment.has_pdf },
+        po: {
+          ...current.po,
+          has_pdf: attachment.has_pdf,
+          pdf_original_filename: attachment.pdf_original_filename,
+        },
       }));
+      setAutofillNotice(null);
     } catch (requestError) {
       if (requestError.status === 401) onSessionExpired();
       else throw requestError;
+    } finally {
+      setWorking(null);
+    }
+  }
+
+  async function reviewPo(candidate) {
+    const { fields, fieldErrors: formatErrors } = encodePoForm(candidate);
+    setError('');
+    setFeedback('');
+    try {
+      const result = await requestJson(`${path}/check`, { method: 'POST', json: fields });
+      const issues = { ...result.field_errors, ...formatErrors };
+      setFieldErrors(issues);
+      setWarnings(result.warnings);
+      if (Object.keys(issues).length) setError('Check the highlighted fields.');
+      else setFeedback('Details checked.');
+    } catch (requestError) {
+      if (requestError.status === 401) {
+        onSessionExpired();
+        return;
+      }
+      setFieldErrors((current) => ({ ...current, ...formatErrors }));
+      setError(requestError.message);
+    }
+  }
+
+  async function checkDetails() {
+    if (!editable || working) return;
+    setWorking('check');
+    try {
+      await reviewPo(form);
+    } finally {
+      setWorking(null);
+    }
+  }
+
+  async function autofill() {
+    if (!editable || !po.has_pdf || working) return;
+    setWorking('autofill');
+    setAutofillNotice(null);
+    try {
+      const result = await requestJson(`${path}/autofill`, { method: 'POST' });
+      if (result.extraction_method === 'manual') {
+        setAutofillNotice({ message: result.message });
+        await reviewPo(form);
+        return;
+      }
+
+      const suggestions = pdfSuggestionsForForm(form, result);
+      const header = { ...form.header, ...suggestions.header };
+      const items = suggestions.items.length ? suggestions.items : form.items;
+      const messages = [];
+      let reviewedForm = form;
+
+      if (Object.keys(suggestions.header).length || suggestions.items.length) {
+        reviewedForm = { ...form, header, items, extractionMethod: result.extraction_method };
+        setRecord((current) => ({ ...current, form: reviewedForm }));
+        if (suggestions.items.length) {
+          setWarnings((current) => current.filter((warning) => warning !== noItemsWarning));
+        }
+        messages.push('Review the autofilled details, then save your changes.');
+      }
+      if (Object.values(header).some((value) => !value.trim())) {
+        messages.push('Enter any missing header details by hand.');
+      }
+      if (!items.length) {
+        messages.push('Line items could not be read reliably. Enter them by hand.');
+      }
+      setAutofillNotice({ message: messages.join(' ') || 'Your existing entries were kept.' });
+      await reviewPo(reviewedForm);
+    } catch (requestError) {
+      if (requestError.status === 401) onSessionExpired();
+      else setAutofillNotice({ message: requestError.message, isError: true });
     } finally {
       setWorking(null);
     }
@@ -102,11 +186,14 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
     const draft = buildPoPatch(form, formFromPo(po));
     setError('');
     setFeedback('');
-    setWarnings([]);
-    setFieldErrors(draft.fieldErrors);
     if (Object.keys(draft.fieldErrors).length) {
+      setFieldErrors((current) => ({ ...current, ...draft.fieldErrors }));
       setError('Check the highlighted fields.');
       return;
+    }
+    if (shouldSubmit) {
+      setWarnings([]);
+      setFieldErrors({});
     }
 
     const hasEdits = Object.keys(draft.patch).length > 0;
@@ -117,6 +204,7 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
         const updated = await requestJson(path, { method: 'PATCH', json: draft.patch });
         savedPo = { ...po, ...updated };
         setRecord({ po: savedPo, form: formFromPo(savedPo) });
+        setAutofillNotice(null);
       }
 
       if (!shouldSubmit) {
@@ -143,8 +231,8 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
         return;
       }
       setError(requestError.message);
-      setFieldErrors(requestError.details?.field_errors ?? {});
-      setWarnings(requestError.details?.warnings ?? []);
+      if (requestError.details?.field_errors) setFieldErrors(requestError.details.field_errors);
+      if (requestError.details?.warnings) setWarnings(requestError.details.warnings);
     } finally {
       setWorking(null);
     }
@@ -177,8 +265,28 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
               {visibleWarnings.map((warning) => <li key={warning}>{warning}</li>)}
             </ul>
           )}
-          <OriginalPdf href={`${path}/pdf`} hasPdf={po.has_pdf}>
-            {editable && <PdfUpload hasPdf={po.has_pdf} working={working} onUpload={uploadPdf} />}
+          <OriginalPdf href={`${path}/pdf`} hasPdf={po.has_pdf} extractionMethod={form.extractionMethod}>
+            {editable && (
+              <PdfUpload
+                hasPdf={po.has_pdf}
+                filename={po.pdf_original_filename}
+                working={working}
+                onUpload={uploadPdf}
+              />
+            )}
+            {editable && po.has_pdf && (
+              <div className="pdf-autofill">
+                <button className="button-secondary" type="button" disabled={Boolean(working)} onClick={autofill}>
+                  {working === 'autofill' ? 'Reading PDF…' : 'Autofill from PDF'}
+                </button>
+                {autofillNotice && (
+                  <p
+                    className={autofillNotice.isError ? 'form-error' : 'pdf-extraction'}
+                    role={autofillNotice.isError ? 'alert' : 'status'}
+                  >{autofillNotice.message}</p>
+                )}
+              </div>
+            )}
           </OriginalPdf>
           <form onSubmit={(event) => {
             event.preventDefault();
@@ -195,6 +303,9 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
               {feedback && <p className="editor-feedback save-feedback" role="status">{feedback}</p>}
               {editable && (
                 <div className="editor-actions">
+                  <button className="button-secondary" type="button" onClick={checkDetails}>
+                    {working === 'check' ? 'Checking…' : 'Check details'}
+                  </button>
                   <button className="button-secondary" type="submit">
                     {working === 'save' ? 'Saving…' : 'Save changes'}
                   </button>

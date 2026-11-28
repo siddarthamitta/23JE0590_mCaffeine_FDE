@@ -142,7 +142,7 @@ function FinancePo({ poId, username, onBack, onDecided, onSessionExpired }) {
       {po && (
         <>
           <PurchaseOrderFields form={formFromPo(po)} creatorUsername={po.creator_username} />
-          <OriginalPdf href={`${path}/pdf`} hasPdf={po.has_pdf} />
+          <OriginalPdf href={`${path}/pdf`} hasPdf={po.has_pdf} extractionMethod={po.extraction_method} />
           <ActionHistory history={po.history ?? []} />
 
           <section className="editor-card" aria-labelledby="decision-title">

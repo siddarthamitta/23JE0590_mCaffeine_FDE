@@ -64,6 +64,7 @@ export const itemFields = [
 
 export function formFromPo(po) {
   return {
+    extractionMethod: po.extraction_method ?? 'manual',
     header: {
       po_number: po.po_number ?? '',
       po_date: po.po_date?.split('-').reverse().join('-') ?? '',
@@ -81,12 +82,22 @@ export function formFromPo(po) {
   };
 }
 
+export function pdfSuggestionsForForm(form, { fields, items }) {
+  const suggestions = formFromPo({ ...fields, items: form.items.length ? [] : items ?? [] });
+  return {
+    header: Object.fromEntries(
+      Object.entries(suggestions.header).filter(([name, value]) => value && !form.header[name].trim()),
+    ),
+    items: suggestions.items,
+  };
+}
+
 export function emptyLineItem(key) {
   return { key, ...Object.fromEntries(itemFields.map(({ name }) => [name, ''])) };
 }
 
-export function buildPoPatch(form, previousForm) {
-  const patch = {};
+export function encodePoForm(form, previousForm) {
+  const fields = {};
   const fieldErrors = {};
 
   function encodeField(target, field, value, path = '') {
@@ -101,16 +112,24 @@ export function buildPoPatch(form, previousForm) {
 
   for (const field of headerFields) {
     const value = form.header[field.name];
-    if (value !== previousForm.header[field.name]) encodeField(patch, field, value);
+    if (!previousForm || value !== previousForm.header[field.name]) encodeField(fields, field, value);
   }
 
-  if (JSON.stringify(form.items) !== JSON.stringify(previousForm.items)) {
-    patch.items = form.items.map((item, index) => {
+  if (!previousForm || JSON.stringify(form.items) !== JSON.stringify(previousForm.items)) {
+    fields.items = form.items.map((item, index) => {
       const row = {};
       for (const field of itemFields) encodeField(row, field, item[field.name], `items.${index}.`);
       return row;
     });
   }
 
+  return { fields, fieldErrors };
+}
+
+export function buildPoPatch(form, previousForm) {
+  const { fields: patch, fieldErrors } = encodePoForm(form, previousForm);
+  if (form.extractionMethod !== previousForm.extractionMethod) {
+    patch.extraction_method = form.extractionMethod;
+  }
   return { patch, fieldErrors };
 }
