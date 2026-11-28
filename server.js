@@ -1,13 +1,18 @@
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import bcrypt from 'bcryptjs';
 import { parse as parseCookies } from 'cookie';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import { Pool } from 'pg';
+import { getPrivatePdfBucket, isValidPdf, maxPdfBytes } from './pdfStorage.js';
 
 const app = express();
 const port = Number(process.env.PORT || 3000);
-const healthTimeoutMs = 3000;
+const healthTimeoutMs = Number(process.env.DATABASE_TIMEOUT_MS?.trim() || 3000);
+if (!Number.isInteger(healthTimeoutMs) || healthTimeoutMs < 1 || healthTimeoutMs > 2_147_483_647) {
+  throw new Error('DATABASE_TIMEOUT_MS must be a positive integer no greater than 2147483647');
+}
 const sessionCookieName = 'po_session';
 const sessionAlgorithm = 'HS256';
 const sessionLifetimeSeconds = 15 * 60;
@@ -18,6 +23,8 @@ const sessionCookieOptions = {
   path: '/api',
 };
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ownedPoWhere = 'po.id = $1 AND po.created_by = $2';
+const submittedPoWhere = "po.id = $1 AND po.status = 'SUBMITTED'";
 const databaseUrl = process.env.DATABASE_URL?.trim();
 const jwtSecret = process.env.JWT_SECRET;
 const pool = databaseUrl
@@ -322,20 +329,28 @@ async function runPoTransaction(work) {
   }
 }
 
-async function lockEditablePo(client, ownedPo) {
-  const { rows: [po] } = await client.query(
-    `SELECT status FROM app.purchase_orders
-     WHERE id = $1 AND created_by = $2
-     FOR UPDATE`,
+async function readOwnedPo(database, ownedPo, lock = false) {
+  const { rows: [po] } = await database.query(
+    `SELECT po.status, po.pdf_object_key FROM app.purchase_orders AS po
+     WHERE ${ownedPoWhere}
+     ${lock ? 'FOR UPDATE' : ''}`,
     ownedPo,
   );
+  return po;
+}
+
+function requireEditablePo(po) {
   if (!po) {
     throw new PoRequestError(404, 'PO not found');
   }
   if (po.status !== 'DRAFT' && po.status !== 'REJECTED') {
     throw new PoRequestError(409, 'PO is locked');
   }
-  return po.status;
+  return po;
+}
+
+async function lockEditablePo(client, ownedPo) {
+  return requireEditablePo(await readOwnedPo(client, ownedPo, true));
 }
 
 const tolerancePaise = 100n;
@@ -437,9 +452,10 @@ const poHistoryColumn = `COALESCE((
 
 const poDetailQuery = `SELECT ${poColumns}, ${poItemsColumn}
   FROM app.purchase_orders AS po
-  WHERE po.id = $1 AND po.created_by = $2`;
+  WHERE ${ownedPoWhere}`;
 
-const poDetailColumns = `${poColumns}, ${poItemsColumn}, ${poHistoryColumn}`;
+const poDetailColumns = `${poColumns}, ${poItemsColumn}, ${poHistoryColumn},
+  po.pdf_object_key IS NOT NULL AS has_pdf`;
 const poCreatorColumn = `(
     SELECT creator.username FROM app.users AS creator WHERE creator.id = po.created_by
   ) AS creator_username`;
@@ -459,6 +475,40 @@ async function sendPoDetail(res, poId, query, parameters = []) {
   } catch (error) {
     logError('PO lookup failed', error);
     return res.status(503).json({ error: 'PO lookup unavailable' });
+  }
+}
+
+async function sendOriginalPdf(res, poId, where, parameters = []) {
+  if (!uuidPattern.test(poId)) {
+    return res.status(404).json({ error: 'Original PDF not found' });
+  }
+
+  try {
+    const { rows: [po] } = await pool.query(
+      `SELECT po.pdf_object_key FROM app.purchase_orders AS po WHERE ${where}`,
+      [poId, ...parameters],
+    );
+    if (!po?.pdf_object_key) {
+      return res.status(404).json({ error: 'Original PDF not found' });
+    }
+
+    const bucket = await getPrivatePdfBucket();
+    const { data, error } = await bucket.createSignedUrl(po.pdf_object_key, 120);
+    if (error) throw error;
+    res.set('Referrer-Policy', 'no-referrer');
+    return res.redirect(302, data.signedUrl);
+  } catch (error) {
+    logError('Original PDF lookup failed', error);
+    return res.status(503).json({ error: 'Original PDF unavailable' });
+  }
+}
+
+async function removePdfObject(bucket, key) {
+  try {
+    const { error } = await bucket.remove([key]);
+    if (error) throw error;
+  } catch (error) {
+    logError(`PDF cleanup failed for ${key}`, error);
   }
 }
 
@@ -507,7 +557,7 @@ poRouter.get('/:id', (req, res) => {
     req.params.id,
     `SELECT ${poDetailColumns}
      FROM app.purchase_orders AS po
-     WHERE po.id = $1 AND po.created_by = $2`,
+     WHERE ${ownedPoWhere}`,
     [req.user.id],
   );
 });
@@ -525,7 +575,7 @@ poRouter.patch(
     const ownedPo = [poId, req.user.id];
     try {
       const savedPo = await runPoTransaction(async (client) => {
-        const currentStatus = await lockEditablePo(client, ownedPo);
+        const { status: currentStatus } = await lockEditablePo(client, ownedPo);
         const body = readPoBody(req);
         const header = normalizePoHeader(body);
         if (currentStatus === 'REJECTED' && Object.hasOwn(body, 'po_number') && header.po_number === null) {
@@ -578,7 +628,7 @@ poRouter.post('/:id/submit', async (req, res) => {
   const ownedPo = [poId, req.user.id];
   try {
     const submittedPo = await runPoTransaction(async (client) => {
-      const previousStatus = await lockEditablePo(client, ownedPo);
+      const { status: previousStatus } = await lockEditablePo(client, ownedPo);
       // Read after locking to see any changes committed by an edit we waited for.
       const { rows: [po] } = await client.query(poDetailQuery, ownedPo);
       const warnings = validatePoForSubmission(po);
@@ -602,6 +652,82 @@ poRouter.post('/:id/submit', async (req, res) => {
     return sendPoWriteError(res, error, 'PO submission');
   }
 });
+
+poRouter.get('/:id/pdf', (req, res) => {
+  return sendOriginalPdf(res, req.params.id, ownedPoWhere, [req.user.id]);
+});
+
+poRouter.put(
+  '/:id/pdf',
+  express.raw({ type: 'application/pdf', limit: maxPdfBytes, inflate: false }),
+  (error, _req, res, _next) => {
+    const status = error.status ?? 400;
+    const message = status === 413 ? 'PDF must be 5 MB or smaller' : 'Invalid PDF upload';
+    return res.status(status).json({ error: message });
+  },
+  async (req, res) => {
+    const poId = req.params.id.toLowerCase();
+    if (!uuidPattern.test(poId)) {
+      return res.status(404).json({ error: 'PO not found' });
+    }
+
+    const ownedPo = [poId, req.user.id];
+    const folder = `purchase-orders/${poId}/`;
+    const objectKey = `${folder}${randomUUID()}.pdf`;
+    let bucket;
+    let uploaded = false;
+    let readyToCommit = false;
+    let previousKey;
+
+    try {
+      requireEditablePo(await readOwnedPo(pool, ownedPo));
+      if (!Buffer.isBuffer(req.body) || !(await isValidPdf(req.body))) {
+        throw new PoRequestError(400, 'Upload a valid PDF');
+      }
+
+      bucket = await getPrivatePdfBucket();
+      const { error } = await bucket.upload(objectKey, req.body, {
+        cacheControl: '0',
+        contentType: 'application/pdf',
+        upsert: false,
+      });
+      if (error) throw error;
+      uploaded = true;
+
+      await runPoTransaction(async (client) => {
+        const po = await lockEditablePo(client, ownedPo);
+        previousKey = po.pdf_object_key;
+        await client.query(
+          `UPDATE app.purchase_orders SET pdf_object_key = $3
+           WHERE id = $1 AND created_by = $2`,
+          [...ownedPo, objectKey],
+        );
+        readyToCommit = true;
+      });
+    } catch (error) {
+      if (readyToCommit) {
+        // A lost COMMIT response can still mean the database saved the key.
+        let currentPo;
+        try {
+          currentPo = await runPoTransaction((client) => readOwnedPo(client, ownedPo, true));
+        } catch (verificationError) {
+          logError(`Could not verify PDF attachment save for ${objectKey}`, verificationError);
+          return sendPoWriteError(res, error, 'PDF attachment');
+        }
+        if (currentPo?.pdf_object_key === objectKey) {
+          if (previousKey?.startsWith(folder)) await removePdfObject(bucket, previousKey);
+          return res.status(200).json({ has_pdf: true });
+        }
+      }
+
+      if (uploaded) await removePdfObject(bucket, objectKey);
+      return sendPoWriteError(res, error, 'PDF attachment');
+    }
+
+    if (previousKey?.startsWith(folder)) await removePdfObject(bucket, previousKey);
+    return res.status(200).json({ has_pdf: true });
+  },
+);
 
 app.use('/api/pos', poRouter);
 
@@ -629,8 +755,12 @@ approvalsRouter.get('/:id', (req, res) => {
     req.params.id,
     `SELECT ${poDetailColumns}, ${poCreatorColumn}
      FROM app.purchase_orders AS po
-     WHERE po.id = $1 AND po.status = 'SUBMITTED'`,
+     WHERE ${submittedPoWhere}`,
   );
+});
+
+approvalsRouter.get('/:id/pdf', (req, res) => {
+  return sendOriginalPdf(res, req.params.id, submittedPoWhere);
 });
 
 async function decidePo(req, res, action) {

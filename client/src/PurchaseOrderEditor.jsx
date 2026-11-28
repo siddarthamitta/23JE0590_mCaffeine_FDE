@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { requestJson } from './api.js';
+import { OriginalPdf, PdfUpload } from './OriginalPdf.jsx';
 import PoStatus from './PoStatus.jsx';
 import { ActionHistory, PurchaseOrderFields } from './PurchaseOrderDetails.jsx';
 import { buildPoPatch, emptyLineItem, formFromPo } from './purchaseOrderForm.js';
@@ -73,6 +74,27 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
       ...current,
       items: current.items.map((row) => row.key === key ? { ...row, [field]: value } : row),
     }), errorKey);
+  }
+
+  async function uploadPdf(file) {
+    if (!editable || working) return;
+    setWorking('upload');
+    try {
+      const attachment = await requestJson(`${path}/pdf`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/pdf' },
+        body: file,
+      });
+      setRecord((current) => ({
+        ...current,
+        po: { ...current.po, has_pdf: attachment.has_pdf },
+      }));
+    } catch (requestError) {
+      if (requestError.status === 401) onSessionExpired();
+      else throw requestError;
+    } finally {
+      setWorking(null);
+    }
   }
 
   async function save(shouldSubmit) {
@@ -155,6 +177,9 @@ export default function PurchaseOrderEditor({ poId, onBack, onSessionExpired }) 
               {visibleWarnings.map((warning) => <li key={warning}>{warning}</li>)}
             </ul>
           )}
+          <OriginalPdf href={`${path}/pdf`} hasPdf={po.has_pdf}>
+            {editable && <PdfUpload hasPdf={po.has_pdf} working={working} onUpload={uploadPdf} />}
+          </OriginalPdf>
           <form onSubmit={(event) => {
             event.preventDefault();
             void save(false);

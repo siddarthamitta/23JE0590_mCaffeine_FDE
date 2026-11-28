@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { requestJson } from './api.js';
+import { OriginalPdf } from './OriginalPdf.jsx';
 import PoStatus from './PoStatus.jsx';
 import { ActionHistory, PurchaseOrderFields } from './PurchaseOrderDetails.jsx';
 import { formFromPo, paiseToRupees } from './purchaseOrderForm.js';
@@ -141,6 +142,7 @@ function FinancePo({ poId, username, onBack, onDecided, onSessionExpired }) {
       {po && (
         <>
           <PurchaseOrderFields form={formFromPo(po)} creatorUsername={po.creator_username} />
+          <OriginalPdf href={`${path}/pdf`} hasPdf={po.has_pdf} />
           <ActionHistory history={po.history ?? []} />
 
           <section className="editor-card" aria-labelledby="decision-title">

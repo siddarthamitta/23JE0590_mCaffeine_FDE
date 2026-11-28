@@ -11,10 +11,12 @@
     "build": "npm run build --workspace client"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.119.2",
     "bcryptjs": "^3.0.3",
     "cookie": "^0.7.2",
     "express": "^5.3.0",
     "jsonwebtoken": "^9.0.3",
+    "pdf-lib": "^1.17.1",
     "pg": "^8.23.1"
   }
 }
