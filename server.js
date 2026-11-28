@@ -188,8 +188,130 @@ function normalizeOptionalField(value) {
   return typeof value === 'string' ? value.trim() || null : value ?? null;
 }
 
+class PoRequestError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function handlePoJsonError(error, _req, res, _next) {
+  return res.status(error.status ?? 400).json({ error: 'Invalid draft request' });
+}
+
+function readPoBody(req) {
+  if (req.body === undefined && req.get('content-length') !== '0' && req.is('application/json') === false) {
+    throw new PoRequestError(415, 'Draft fields must be sent as JSON');
+  }
+  if (Array.isArray(req.body)) {
+    throw new PoRequestError(400, 'Draft fields must be a JSON object');
+  }
+  return req.body ?? {};
+}
+
+function isOptionalText(value) {
+  return value === null || typeof value === 'string';
+}
+
+function isOptionalPaise(value) {
+  return value === null || Number.isSafeInteger(value) || (typeof value === 'string' && /^-?\d+$/.test(value));
+}
+
+function normalizePoHeader(body) {
+  const poNumber = normalizeOptionalField(body.po_number);
+  const poDate = normalizeOptionalField(body.po_date);
+  const vendorName = normalizeOptionalField(body.vendor_name);
+  const totalPaise = normalizeOptionalField(body.document_total_paise);
+
+  if (!isOptionalText(poNumber) || !isOptionalText(vendorName)) {
+    throw new PoRequestError(400, 'po_number and vendor_name must be text when supplied');
+  }
+  if (poDate !== null && (typeof poDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(poDate))) {
+    throw new PoRequestError(400, 'po_date must use YYYY-MM-DD');
+  }
+  if (!isOptionalPaise(totalPaise)) {
+    throw new PoRequestError(400, 'document_total_paise must be a whole number of paise');
+  }
+
+  return {
+    po_number: poNumber?.toUpperCase() ?? null,
+    po_date: poDate,
+    vendor_name: vendorName,
+    document_total_paise: totalPaise,
+  };
+}
+
+function normalizePoItems(items) {
+  if (!Array.isArray(items)) {
+    throw new PoRequestError(400, 'items must be an array');
+  }
+
+  return items.map((item, index) => {
+    const label = `Line item ${index + 1}`;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new PoRequestError(400, `${label} must be a JSON object`);
+    }
+
+    const sku = normalizeOptionalField(item.sku);
+    const description = normalizeOptionalField(item.description);
+    const quantity = normalizeOptionalField(item.quantity);
+    const unitPrice = normalizeOptionalField(item.unit_price_paise);
+    const lineTotal = normalizeOptionalField(item.line_total_paise);
+
+    if (!isOptionalText(sku) || !isOptionalText(description)) {
+      throw new PoRequestError(400, `${label} has a SKU or description that is not text`);
+    }
+    if (quantity !== null && (
+      (typeof quantity !== 'string' && typeof quantity !== 'number') ||
+      !/^-?(?:\d+(?:\.\d{0,3})?|\.\d{1,3})$/.test(String(quantity))
+    )) {
+      throw new PoRequestError(400, `${label} quantity must have at most three decimal places`);
+    }
+    if (!isOptionalPaise(unitPrice) || !isOptionalPaise(lineTotal)) {
+      throw new PoRequestError(400, `${label} prices and totals must be whole numbers of paise`);
+    }
+
+    return {
+      sku,
+      description,
+      quantity,
+      unit_price_paise: unitPrice,
+      line_total_paise: lineTotal,
+    };
+  });
+}
+
+function sendPoWriteError(res, error, operation) {
+  if (error instanceof PoRequestError) {
+    return res.status(error.status).json({ error: error.message });
+  }
+  if (error.code === '23505' && error.constraint === 'purchase_orders_po_number_key') {
+    return res.status(409).json({ error: 'PO number already exists' });
+  }
+  if (error.code?.startsWith('22') || error.constraint === 'purchase_orders_po_number_format') {
+    return res.status(400).json({ error: 'Invalid draft fields' });
+  }
+  logError(`${operation} failed`, error);
+  return res.status(503).json({ error: `${operation} unavailable` });
+}
+
 const poColumns = `id, status, po_number, to_char(po_date, 'YYYY-MM-DD') AS po_date,
   vendor_name, document_total_paise::text AS document_total_paise, created_at`;
+
+const poDetailQuery = `SELECT ${poColumns}, COALESCE((
+    SELECT jsonb_agg(jsonb_build_object(
+      'line_number', item.line_number,
+      'sku', item.sku,
+      'description', item.description,
+      'quantity', item.quantity::text,
+      'unit_price_paise', item.unit_price_paise::text,
+      'line_total_paise', item.line_total_paise::text
+    ) ORDER BY item.line_number)
+    FROM app.po_items AS item
+    WHERE item.po_id = po.id
+  ), '[]'::jsonb) AS items
+  FROM app.purchase_orders AS po
+  WHERE po.id = $1 AND po.created_by = $2`;
 
 const poRouter = express.Router();
 poRouter.use(requireAuth, requireCreator);
@@ -197,54 +319,19 @@ poRouter.use(requireAuth, requireCreator);
 poRouter.post(
   '/',
   express.json({ limit: '4kb' }),
-  (error, _req, res, _next) => {
-    return res.status(error.status ?? 400).json({ error: 'Invalid draft request' });
-  },
+  handlePoJsonError,
   async (req, res) => {
-    if (req.body === undefined && req.get('content-length') !== '0' && req.is('application/json') === false) {
-      return res.status(415).json({ error: 'Draft fields must be sent as JSON' });
-    }
-    if (Array.isArray(req.body)) {
-      return res.status(400).json({ error: 'Draft fields must be a JSON object' });
-    }
-
-    const body = req.body ?? {};
-    const poNumber = normalizeOptionalField(body.po_number);
-    const poDate = normalizeOptionalField(body.po_date);
-    const vendorName = normalizeOptionalField(body.vendor_name);
-    const totalPaise = normalizeOptionalField(body.document_total_paise);
-
-    if ([poNumber, vendorName].some((value) => value !== null && typeof value !== 'string')) {
-      return res.status(400).json({ error: 'po_number and vendor_name must be text when supplied' });
-    }
-    if (poDate !== null && (typeof poDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(poDate))) {
-      return res.status(400).json({ error: 'po_date must use YYYY-MM-DD' });
-    }
-    if (
-      totalPaise !== null &&
-      !Number.isSafeInteger(totalPaise) &&
-      !(typeof totalPaise === 'string' && /^-?\d+$/.test(totalPaise))
-    ) {
-      return res.status(400).json({ error: 'document_total_paise must be a whole number of paise' });
-    }
-
     try {
+      const header = normalizePoHeader(readPoBody(req));
       const { rows } = await pool.query(
         `INSERT INTO app.purchase_orders (created_by, po_number, po_date, vendor_name, document_total_paise)
          VALUES ($1, $2, $3, $4, $5)
          RETURNING ${poColumns}`,
-        [req.user.id, poNumber?.toUpperCase() ?? null, poDate, vendorName, totalPaise],
+        [req.user.id, header.po_number, header.po_date, header.vendor_name, header.document_total_paise],
       );
       return res.status(201).json(rows[0]);
     } catch (error) {
-      if (error.code === '23505' && error.constraint === 'purchase_orders_po_number_key') {
-        return res.status(409).json({ error: 'PO number already exists' });
-      }
-      if (error.code?.startsWith('22') || error.constraint === 'purchase_orders_po_number_format') {
-        return res.status(400).json({ error: 'Invalid draft fields' });
-      }
-      logError('Draft creation failed', error);
-      return res.status(503).json({ error: 'Draft creation unavailable' });
+      return sendPoWriteError(res, error, 'Draft creation');
     }
   },
 );
@@ -272,12 +359,7 @@ poRouter.get('/:id', async (req, res) => {
   }
 
   try {
-    const { rows } = await pool.query(
-      `SELECT ${poColumns}
-       FROM app.purchase_orders
-       WHERE id = $1 AND created_by = $2`,
-      [req.params.id, req.user.id],
-    );
+    const { rows } = await pool.query(poDetailQuery, [req.params.id, req.user.id]);
     if (!rows[0]) {
       return res.status(404).json(notFound);
     }
@@ -287,6 +369,92 @@ poRouter.get('/:id', async (req, res) => {
     return res.status(503).json({ error: 'PO lookup unavailable' });
   }
 });
+
+poRouter.patch(
+  '/:id',
+  express.json({ limit: '100kb' }),
+  handlePoJsonError,
+  async (req, res) => {
+    const poId = req.params.id;
+    if (!uuidPattern.test(poId)) {
+      return res.status(404).json({ error: 'PO not found' });
+    }
+
+    const ownedPo = [poId, req.user.id];
+    let client;
+    let discardClient = false;
+    let savedPo;
+
+    try {
+      client = await pool.connect();
+      await client.query('BEGIN');
+
+      const { rows: [currentPo] } = await client.query(
+        `SELECT status FROM app.purchase_orders
+         WHERE id = $1 AND created_by = $2
+         FOR UPDATE`,
+        ownedPo,
+      );
+      if (!currentPo) {
+        throw new PoRequestError(404, 'PO not found');
+      }
+      if (currentPo.status !== 'DRAFT' && currentPo.status !== 'REJECTED') {
+        throw new PoRequestError(409, 'PO is locked');
+      }
+
+      const body = readPoBody(req);
+      const header = normalizePoHeader(body);
+      if (currentPo.status === 'REJECTED' && Object.hasOwn(body, 'po_number') && header.po_number === null) {
+        throw new PoRequestError(400, 'A rejected PO must have a PO number');
+      }
+      const items = Object.hasOwn(body, 'items') ? normalizePoItems(body.items) : null;
+      const headerUpdates = Object.entries(header).filter(([field]) => Object.hasOwn(body, field));
+
+      if (headerUpdates.length) {
+        // Column names come from the fixed header fields above. Values use parameters.
+        const assignments = headerUpdates.map(([field], index) => `${field} = $${index + 3}`);
+        const values = headerUpdates.map(([, value]) => value);
+        await client.query(
+          `UPDATE app.purchase_orders SET ${assignments.join(', ')}
+           WHERE id = $1 AND created_by = $2`,
+          [...ownedPo, ...values],
+        );
+      }
+
+      if (items !== null) {
+        await client.query('DELETE FROM app.po_items WHERE po_id = $1', [poId]);
+        if (items.length) {
+          await client.query(
+            `INSERT INTO app.po_items (po_id, line_number, sku, description, quantity, unit_price_paise, line_total_paise)
+             SELECT $1::uuid, line_number::integer, item->>'sku', item->>'description',
+                    (item->>'quantity')::numeric, (item->>'unit_price_paise')::bigint,
+                    (item->>'line_total_paise')::bigint
+             FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS entries(item, line_number)`,
+            [poId, JSON.stringify(items)],
+          );
+        }
+      }
+
+      const { rows } = await client.query(poDetailQuery, ownedPo);
+      savedPo = rows[0];
+      await client.query('COMMIT');
+    } catch (error) {
+      if (client) {
+        try {
+          await client.query('ROLLBACK');
+        } catch (rollbackError) {
+          discardClient = true;
+          logError('PO edit rollback failed', rollbackError);
+        }
+      }
+      return sendPoWriteError(res, error, 'PO edit');
+    } finally {
+      client?.release(discardClient);
+    }
+
+    return res.status(200).json(savedPo);
+  },
+);
 
 app.use('/api/pos', poRouter);
 
