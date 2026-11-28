@@ -189,9 +189,10 @@ function normalizeOptionalField(value) {
 }
 
 class PoRequestError extends Error {
-  constructor(status, message) {
+  constructor(status, message, details = {}) {
     super(message);
     this.status = status;
+    this.details = details;
   }
 }
 
@@ -283,7 +284,7 @@ function normalizePoItems(items) {
 
 function sendPoWriteError(res, error, operation) {
   if (error instanceof PoRequestError) {
-    return res.status(error.status).json({ error: error.message });
+    return res.status(error.status).json({ error: error.message, ...error.details });
   }
   if (error.code === '23505' && error.constraint === 'purchase_orders_po_number_key') {
     return res.status(409).json({ error: 'PO number already exists' });
@@ -293,6 +294,111 @@ function sendPoWriteError(res, error, operation) {
   }
   logError(`${operation} failed`, error);
   return res.status(503).json({ error: `${operation} unavailable` });
+}
+
+async function runPoTransaction(work) {
+  const client = await pool.connect();
+  let discardClient = false;
+
+  try {
+    await client.query('BEGIN');
+    const result = await work(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (rollbackError) {
+      discardClient = true;
+      logError('PO transaction rollback failed', rollbackError);
+    }
+    throw error;
+  } finally {
+    client.release(discardClient);
+  }
+}
+
+async function lockEditablePo(client, ownedPo) {
+  const { rows: [po] } = await client.query(
+    `SELECT status FROM app.purchase_orders
+     WHERE id = $1 AND created_by = $2
+     FOR UPDATE`,
+    ownedPo,
+  );
+  if (!po) {
+    throw new PoRequestError(404, 'PO not found');
+  }
+  if (po.status !== 'DRAFT' && po.status !== 'REJECTED') {
+    throw new PoRequestError(409, 'PO is locked');
+  }
+  return po.status;
+}
+
+const tolerancePaise = 100n;
+const quantityScale = 1000n;
+
+function withinTolerance(actual, expected, tolerance) {
+  const difference = actual - expected;
+  return difference >= -tolerance && difference <= tolerance;
+}
+
+function quantityInThousandths(value) {
+  const [whole, fraction = ''] = value.split('.');
+  return BigInt(whole + fraction.padEnd(3, '0'));
+}
+
+function validatePoForSubmission(po) {
+  const fieldErrors = {};
+  const warnings = po.items.length ? [] : ['Line items not checked'];
+
+  if (!po.po_number) fieldErrors.po_number = 'PO number is required';
+  if (!po.po_date) fieldErrors.po_date = 'PO date is required';
+  if (!po.vendor_name?.trim()) fieldErrors.vendor_name = 'Vendor name is required';
+
+  const documentTotal = po.document_total_paise === null ? null : BigInt(po.document_total_paise);
+  if (documentTotal === null) fieldErrors.document_total_paise = 'Document total is required';
+
+  let sumOfLineTotals = 0n;
+  let allLineTotalsPresent = true;
+
+  for (const [index, item] of po.items.entries()) {
+    const field = `items.${index}`;
+    const quantity = item.quantity === null ? null : quantityInThousandths(item.quantity);
+    const unitPrice = item.unit_price_paise === null ? null : BigInt(item.unit_price_paise);
+    const validQuantity = quantity !== null && quantity > 0n;
+    const validUnitPrice = unitPrice !== null && unitPrice > 0n;
+
+    if (!validQuantity) fieldErrors[`${field}.quantity`] = 'Quantity must be positive';
+    if (!validUnitPrice) fieldErrors[`${field}.unit_price_paise`] = 'Unit price must be positive';
+
+    if (item.line_total_paise === null) {
+      fieldErrors[`${field}.line_total_paise`] = 'Line total is required';
+      allLineTotalsPresent = false;
+      continue;
+    }
+
+    const lineTotal = BigInt(item.line_total_paise);
+    sumOfLineTotals += lineTotal;
+
+    // Both sides are in thousandths of a paisa, so fractional quantities need no rounding.
+    if (validQuantity && validUnitPrice && !withinTolerance(
+      lineTotal * quantityScale,
+      quantity * unitPrice,
+      tolerancePaise * quantityScale,
+    )) {
+      fieldErrors[`${field}.line_total_paise`] = 'Line total must match quantity × unit price within ₹1';
+    }
+  }
+
+  if (po.items.length && allLineTotalsPresent && documentTotal !== null &&
+      !withinTolerance(documentTotal, sumOfLineTotals, tolerancePaise)) {
+    fieldErrors.document_total_paise = 'Document total must match the sum of line totals within ₹1';
+  }
+
+  if (Object.keys(fieldErrors).length) {
+    throw new PoRequestError(422, 'PO validation failed', { field_errors: fieldErrors, warnings });
+  }
+  return warnings;
 }
 
 const poColumns = `id, status, po_number, to_char(po_date, 'YYYY-MM-DD') AS po_date,
@@ -381,80 +487,85 @@ poRouter.patch(
     }
 
     const ownedPo = [poId, req.user.id];
-    let client;
-    let discardClient = false;
-    let savedPo;
-
     try {
-      client = await pool.connect();
-      await client.query('BEGIN');
+      const savedPo = await runPoTransaction(async (client) => {
+        const currentStatus = await lockEditablePo(client, ownedPo);
+        const body = readPoBody(req);
+        const header = normalizePoHeader(body);
+        if (currentStatus === 'REJECTED' && Object.hasOwn(body, 'po_number') && header.po_number === null) {
+          throw new PoRequestError(400, 'A rejected PO must have a PO number');
+        }
+        const items = Object.hasOwn(body, 'items') ? normalizePoItems(body.items) : null;
+        const headerUpdates = Object.entries(header).filter(([field]) => Object.hasOwn(body, field));
 
-      const { rows: [currentPo] } = await client.query(
-        `SELECT status FROM app.purchase_orders
-         WHERE id = $1 AND created_by = $2
-         FOR UPDATE`,
-        ownedPo,
-      );
-      if (!currentPo) {
-        throw new PoRequestError(404, 'PO not found');
-      }
-      if (currentPo.status !== 'DRAFT' && currentPo.status !== 'REJECTED') {
-        throw new PoRequestError(409, 'PO is locked');
-      }
-
-      const body = readPoBody(req);
-      const header = normalizePoHeader(body);
-      if (currentPo.status === 'REJECTED' && Object.hasOwn(body, 'po_number') && header.po_number === null) {
-        throw new PoRequestError(400, 'A rejected PO must have a PO number');
-      }
-      const items = Object.hasOwn(body, 'items') ? normalizePoItems(body.items) : null;
-      const headerUpdates = Object.entries(header).filter(([field]) => Object.hasOwn(body, field));
-
-      if (headerUpdates.length) {
-        // Column names come from the fixed header fields above. Values use parameters.
-        const assignments = headerUpdates.map(([field], index) => `${field} = $${index + 3}`);
-        const values = headerUpdates.map(([, value]) => value);
-        await client.query(
-          `UPDATE app.purchase_orders SET ${assignments.join(', ')}
-           WHERE id = $1 AND created_by = $2`,
-          [...ownedPo, ...values],
-        );
-      }
-
-      if (items !== null) {
-        await client.query('DELETE FROM app.po_items WHERE po_id = $1', [poId]);
-        if (items.length) {
+        if (headerUpdates.length) {
+          // Column names come from the fixed header fields above. Values use parameters.
+          const assignments = headerUpdates.map(([field], index) => `${field} = $${index + 3}`);
+          const values = headerUpdates.map(([, value]) => value);
           await client.query(
-            `INSERT INTO app.po_items (po_id, line_number, sku, description, quantity, unit_price_paise, line_total_paise)
-             SELECT $1::uuid, line_number::integer, item->>'sku', item->>'description',
-                    (item->>'quantity')::numeric, (item->>'unit_price_paise')::bigint,
-                    (item->>'line_total_paise')::bigint
-             FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS entries(item, line_number)`,
-            [poId, JSON.stringify(items)],
+            `UPDATE app.purchase_orders SET ${assignments.join(', ')}
+             WHERE id = $1 AND created_by = $2`,
+            [...ownedPo, ...values],
           );
         }
-      }
 
-      const { rows } = await client.query(poDetailQuery, ownedPo);
-      savedPo = rows[0];
-      await client.query('COMMIT');
-    } catch (error) {
-      if (client) {
-        try {
-          await client.query('ROLLBACK');
-        } catch (rollbackError) {
-          discardClient = true;
-          logError('PO edit rollback failed', rollbackError);
+        if (items !== null) {
+          await client.query('DELETE FROM app.po_items WHERE po_id = $1', [poId]);
+          if (items.length) {
+            await client.query(
+              `INSERT INTO app.po_items (po_id, line_number, sku, description, quantity, unit_price_paise, line_total_paise)
+               SELECT $1::uuid, line_number::integer, item->>'sku', item->>'description',
+                      (item->>'quantity')::numeric, (item->>'unit_price_paise')::bigint,
+                      (item->>'line_total_paise')::bigint
+               FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS entries(item, line_number)`,
+              [poId, JSON.stringify(items)],
+            );
+          }
         }
-      }
-      return sendPoWriteError(res, error, 'PO edit');
-    } finally {
-      client?.release(discardClient);
-    }
 
-    return res.status(200).json(savedPo);
+        const { rows } = await client.query(poDetailQuery, ownedPo);
+        return rows[0];
+      });
+      return res.status(200).json(savedPo);
+    } catch (error) {
+      return sendPoWriteError(res, error, 'PO edit');
+    }
   },
 );
+
+poRouter.post('/:id/submit', async (req, res) => {
+  const poId = req.params.id;
+  if (!uuidPattern.test(poId)) {
+    return res.status(404).json({ error: 'PO not found' });
+  }
+
+  const ownedPo = [poId, req.user.id];
+  try {
+    const submittedPo = await runPoTransaction(async (client) => {
+      const previousStatus = await lockEditablePo(client, ownedPo);
+      // Read after locking to see any changes committed by an edit we waited for.
+      const { rows: [po] } = await client.query(poDetailQuery, ownedPo);
+      const warnings = validatePoForSubmission(po);
+      const action = previousStatus === 'DRAFT' ? 'SUBMIT' : 'RESUBMIT';
+
+      await client.query(
+        `UPDATE app.purchase_orders SET status = 'SUBMITTED'
+         WHERE id = $1 AND created_by = $2`,
+        ownedPo,
+      );
+      await client.query(
+        `INSERT INTO app.po_actions (po_id, actor_id, action)
+         VALUES ($1, $2, $3)`,
+        [poId, req.user.id, action],
+      );
+
+      return { ...po, status: 'SUBMITTED', warnings };
+    });
+    return res.status(200).json(submittedPo);
+  } catch (error) {
+    return sendPoWriteError(res, error, 'PO submission');
+  }
+});
 
 app.use('/api/pos', poRouter);
 
