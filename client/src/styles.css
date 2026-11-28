@@ -31,7 +31,7 @@ h1 {
   line-height: 1.12;
 }
 
-button, input {
+button, input, textarea {
   font: inherit;
 }
 
@@ -44,7 +44,7 @@ button:disabled {
   opacity: 0.7;
 }
 
-button:focus-visible, input:focus-visible {
+button:focus-visible, input:focus-visible, textarea:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 3px;
 }
@@ -248,4 +248,259 @@ tbody tr:last-child td {
 
 .logout-error {
   margin-bottom: 1rem;
+}
+
+.section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.po-link, .back-link, .remove-item {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--focus);
+  font-weight: 650;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+
+.po-link {
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-bottom: 1rem;
+}
+
+.editor-heading {
+  justify-content: flex-start;
+}
+
+.editor-heading h1 {
+  overflow-wrap: anywhere;
+}
+
+.editor-fields {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.editor-card {
+  min-width: 0;
+  margin-top: 1.25rem;
+  padding: clamp(0.95rem, 3vw, 1.5rem);
+  border: 1px solid var(--border);
+  border-radius: 0.8rem;
+  background: var(--paper);
+}
+
+.editor-card h2 {
+  margin: 0;
+  font-size: 1.17rem;
+  letter-spacing: -0.02em;
+}
+
+.editor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
+.editor-field {
+  min-width: 0;
+}
+
+.editor-field label, .editor-label {
+  display: block;
+  margin-bottom: 0.4rem;
+  color: var(--muted);
+  font-size: 0.88rem;
+  font-weight: 650;
+}
+
+.editor-input {
+  width: 100%;
+  min-height: 2.5rem;
+  padding: 0.45rem 0.55rem;
+  border: 1px solid #b9ada1;
+  border-radius: 0.45rem;
+  background: white;
+  color: inherit;
+}
+
+.editor-input[aria-invalid="true"] {
+  border-color: #a64034;
+}
+
+.editor-readonly {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.field-error {
+  margin-top: 0.3rem;
+  color: #8c352d;
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+
+.line-items-scroll {
+  margin-top: 0.9rem;
+  overflow-x: auto;
+}
+
+.line-items-table {
+  min-width: 44rem;
+}
+
+.line-items-table th, .line-items-table td {
+  padding: 0.65rem;
+  vertical-align: top;
+}
+
+.line-items-table th:nth-child(2) {
+  width: 29%;
+}
+
+.remove-item {
+  min-height: 2.5rem;
+  color: #8c352d;
+  font-size: 0.85rem;
+}
+
+.editor-empty {
+  margin-top: 0.85rem;
+  color: var(--muted);
+}
+
+.editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.65rem;
+  margin-top: 1rem;
+}
+
+.workspace-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-bottom: 1.65rem;
+}
+
+.workspace-nav button {
+  min-height: 2.5rem;
+  padding: 0.45rem 0.8rem;
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.9rem;
+  font-weight: 650;
+}
+
+.workspace-nav button:hover {
+  background: #efe7dc;
+}
+
+.workspace-nav button[aria-pressed="true"] {
+  border-color: var(--border);
+  background: var(--paper);
+  color: var(--coffee);
+}
+
+.decision-form {
+  display: grid;
+  gap: 0.8rem;
+  margin-top: 0.95rem;
+}
+
+.decision-form textarea {
+  min-height: 5rem;
+  resize: vertical;
+}
+
+.decision-form .editor-actions {
+  margin-top: 0;
+}
+
+.button-reject {
+  color: #8c352d;
+  border-color: #d5a89e;
+}
+
+.button-reject:hover:enabled {
+  background: #f9eae7;
+}
+
+.editor-warnings, .editor-feedback {
+  margin-top: 0.9rem;
+}
+
+.editor-warnings {
+  padding: 0.7rem 0.9rem 0.7rem 2rem;
+  border: 1px solid #e4cba1;
+  border-radius: 0.5rem;
+  background: #fbf1dc;
+  color: #684715;
+}
+
+.save-feedback {
+  color: #285435;
+}
+
+.history-list {
+  margin: 0.8rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.history-list li {
+  padding: 0.8rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.history-list li:last-child {
+  padding-bottom: 0;
+}
+
+.history-entry {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.85rem;
+  align-items: baseline;
+}
+
+.history-entry span, .history-entry time {
+  color: var(--muted);
+  font-size: 0.87rem;
+}
+
+.history-remark {
+  margin-top: 0.45rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }

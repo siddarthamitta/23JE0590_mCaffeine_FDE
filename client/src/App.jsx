@@ -1,34 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-
-const statusLabels = {
-  DRAFT: 'Draft',
-  SUBMITTED: 'Submitted',
-  REJECTED: 'Rejected',
-  APPROVED: 'Approved',
-};
-
-async function requestJson(path, options = {}) {
-  let response;
-  try {
-    response = await fetch(path, { credentials: 'same-origin', ...options });
-  } catch (error) {
-    if (options.signal?.aborted) throw error;
-    throw new Error('Could not reach the server. Try again.');
-  }
-
-  if (response.status === 204) return;
-
-  const data = await response.json().catch(() => null);
-  if (!response.ok) {
-    const error = new Error(data?.error || 'The request failed. Try again.');
-    error.status = response.status;
-    throw error;
-  }
-  if (data === null) {
-    throw new Error('The server returned an unexpected response.');
-  }
-  return data;
-}
+import { requestJson } from './api.js';
+import FinanceWorkspace from './FinanceWorkspace.jsx';
+import PoStatus from './PoStatus.jsx';
+import PurchaseOrderEditor from './PurchaseOrderEditor.jsx';
 
 function RetryNotice({ message, onRetry }) {
   return (
@@ -52,8 +26,7 @@ function LoginForm({ onSignedIn }) {
     try {
       await requestJson('/api/auth/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: fields.get('username'), password: fields.get('password') }),
+        json: { username: fields.get('username'), password: fields.get('password') },
       });
       onSignedIn(await requestJson('/api/auth/me'));
     } catch (requestError) {
@@ -84,9 +57,11 @@ function LoginForm({ onSignedIn }) {
   );
 }
 
-function PurchaseOrderList({ onSessionExpired }) {
+function PurchaseOrderList({ onOpen, onSessionExpired }) {
   const [list, setList] = useState({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState('');
 
   useEffect(() => {
     const controller = new AbortController();
@@ -111,9 +86,29 @@ function PurchaseOrderList({ onSessionExpired }) {
     setAttempt((current) => current + 1);
   }
 
+  async function createDraft() {
+    setCreating(true);
+    setCreateError('');
+    try {
+      const draft = await requestJson('/api/pos', { method: 'POST', json: {} });
+      onOpen(draft.id);
+    } catch (error) {
+      if (error.status === 401) onSessionExpired();
+      else setCreateError(error.message);
+    } finally {
+      setCreating(false);
+    }
+  }
+
   return (
     <section aria-labelledby="orders-title">
-      <h1 id="orders-title">Your purchase orders</h1>
+      <div className="section-heading">
+        <h1 id="orders-title">Your purchase orders</h1>
+        <button className="button-primary" type="button" onClick={createDraft} disabled={creating}>
+          {creating ? 'Creating…' : 'New PO'}
+        </button>
+      </div>
+      {createError && <p className="form-error editor-feedback" role="alert">{createError}</p>}
       <div className="orders-panel">
         {list.status === 'loading' && <p className="panel-message" role="status">Loading purchase orders…</p>}
         {list.status === 'error' && <RetryNotice message={list.message} onRetry={retry} />}
@@ -132,13 +127,13 @@ function PurchaseOrderList({ onSessionExpired }) {
               <tbody>
                 {list.orders.map((po) => (
                   <tr key={po.id}>
-                    <td className="po-number">{po.po_number || '—'}</td>
-                    <td>{po.vendor_name || '—'}</td>
-                    <td>
-                      <span className={`po-status po-status--${po.status.toLowerCase()}`}>
-                        {statusLabels[po.status] ?? po.status}
-                      </span>
+                    <td className="po-number">
+                      <button className="po-link" type="button" onClick={() => onOpen(po.id)} disabled={creating}>
+                        {po.po_number || 'Open draft'}
+                      </button>
                     </td>
+                    <td>{po.vendor_name || '—'}</td>
+                    <td><PoStatus status={po.status} /></td>
                   </tr>
                 ))}
               </tbody>
@@ -147,6 +142,53 @@ function PurchaseOrderList({ onSessionExpired }) {
         )}
       </div>
     </section>
+  );
+}
+
+function CreatorPurchaseOrders({ onSessionExpired }) {
+  const [poId, setPoId] = useState(null);
+
+  if (poId) {
+    return (
+      <PurchaseOrderEditor
+        key={poId}
+        poId={poId}
+        onBack={() => setPoId(null)}
+        onSessionExpired={onSessionExpired}
+      />
+    );
+  }
+
+  return <PurchaseOrderList onOpen={setPoId} onSessionExpired={onSessionExpired} />;
+}
+
+function SignedInWorkspace({ user, onSessionExpired }) {
+  const canCreate = user.roles.includes('CREATOR');
+  const canApprove = user.roles.includes('APPROVER');
+  const [financeSelected, setFinanceSelected] = useState(false);
+  const showFinance = canApprove && (!canCreate || financeSelected);
+
+  return (
+    <>
+      {canCreate && canApprove && (
+        <nav className="workspace-nav" aria-label="PO workspaces">
+          <button type="button" aria-pressed={!showFinance} onClick={() => setFinanceSelected(false)}>
+            My POs
+          </button>
+          <button type="button" aria-pressed={showFinance} onClick={() => setFinanceSelected(true)}>
+            Finance queue
+          </button>
+        </nav>
+      )}
+      {showFinance && <FinanceWorkspace username={user.username} onSessionExpired={onSessionExpired} />}
+      {!showFinance && canCreate && <CreatorPurchaseOrders onSessionExpired={onSessionExpired} />}
+      {!canCreate && !canApprove && (
+        <section>
+          <h1>Purchase orders</h1>
+          <p className="panel-message orders-panel">This account has no purchase order role.</p>
+        </section>
+      )}
+    </>
   );
 }
 
@@ -231,14 +273,7 @@ export default function App() {
         {user && (
           <>
             {logoutError && <p className="form-error logout-error" role="alert">{logoutError}</p>}
-            {user.roles.includes('CREATOR') ? (
-              <PurchaseOrderList key={user.username} onSessionExpired={endSession} />
-            ) : (
-              <section>
-                <h1>Purchase orders</h1>
-                <p className="panel-message orders-panel">The PO list is available to creators.</p>
-              </section>
-            )}
+            <SignedInWorkspace key={user.username} user={user} onSessionExpired={endSession} />
           </>
         )}
       </main>
