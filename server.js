@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import bcrypt from 'bcryptjs';
 import { parse as parseCookies } from 'cookie';
 import express from 'express';
@@ -32,10 +33,6 @@ function logError(message, error) {
 
 pool?.on('error', (error) => {
   logError('Idle database connection error', error);
-});
-
-app.get('/', (_req, res) => {
-  res.type('text/plain').send('mCaffeine PO API is running\n');
 });
 
 app.get('/health', async (_req, res) => {
@@ -697,6 +694,17 @@ approvalsRouter.post(
 );
 
 app.use('/api/approvals', approvalsRouter);
+
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API route not found' });
+});
+
+const clientDist = fileURLToPath(new URL('./client/dist/', import.meta.url));
+app.use(express.static(clientDist));
+
+app.get('/', (_req, res) => {
+  res.type('text/plain').send('mCaffeine PO API is running\n');
+});
 
 const server = app.listen(port, '0.0.0.0');
 

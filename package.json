@@ -3,9 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "workspaces": ["client"],
   "scripts": {
     "start": "node server.js",
-    "seed": "node seed.js"
+    "seed": "node seed.js",
+    "dev:client": "npm run dev --workspace client",
+    "build": "npm run build --workspace client"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",

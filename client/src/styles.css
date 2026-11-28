@@ -1,0 +1,251 @@
+:root {
+  color: #241d17;
+  background: #f6f3ed;
+  font-family: system-ui, "Segoe UI", sans-serif;
+  font-synthesis: none;
+  --paper: #fffdfa;
+  --muted: #6a5e54;
+  --border: #ded5ca;
+  --coffee: #32251c;
+  --focus: #925321;
+  --content-width: 68rem;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  min-width: 18rem;
+  margin: 0;
+}
+
+h1, p {
+  margin: 0;
+}
+
+h1 {
+  font-size: clamp(1.75rem, 3vw, 2.4rem);
+  font-weight: 690;
+  letter-spacing: -0.045em;
+  line-height: 1.12;
+}
+
+button, input {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: wait;
+  opacity: 0.7;
+}
+
+button:focus-visible, input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 3px;
+}
+
+.topbar {
+  background: var(--paper);
+  border-bottom: 1px solid var(--border);
+}
+
+.topbar-inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1.5rem;
+  min-height: 4.5rem;
+  max-width: var(--content-width);
+  margin-inline: auto;
+  padding: 0.75rem clamp(1rem, 4vw, 2.5rem);
+}
+
+.brand, .account {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+}
+
+.wordmark {
+  color: var(--coffee);
+  font-size: 1.2rem;
+  font-weight: 780;
+  letter-spacing: -0.065em;
+}
+
+.product-name {
+  border-left: 1px solid var(--border);
+  padding-left: 0.85rem;
+}
+
+.product-name, .account-name {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.session-page {
+  display: grid;
+  justify-items: center;
+  align-content: start;
+  min-height: calc(100dvh - 4.5rem);
+  padding: clamp(2.5rem, 11vh, 7rem) 1rem 3rem;
+  background: radial-gradient(ellipse at top, #eee1d1, transparent 62%);
+}
+
+.sign-in-card {
+  width: min(100%, 25rem);
+  padding: clamp(1.25rem, 5vw, 2rem);
+  border: 1px solid var(--border);
+  border-radius: 1rem;
+  background: var(--paper);
+  box-shadow: 0 12px 34px #3320160c;
+}
+
+.sign-in-form {
+  display: grid;
+  gap: 1rem;
+  margin-top: 1.5rem;
+}
+
+.sign-in-form label {
+  display: grid;
+  gap: 0.45rem;
+  font-size: 0.9rem;
+  font-weight: 620;
+}
+
+.sign-in-form input {
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid #b9ada1;
+  border-radius: 0.5rem;
+  background: white;
+  color: inherit;
+  font-size: 1rem;
+  font-weight: 400;
+}
+
+.button-primary, .button-secondary {
+  min-height: 2.5rem;
+  padding: 0.5rem 0.85rem;
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+  font-size: 0.9rem;
+  font-weight: 650;
+}
+
+.button-primary {
+  min-height: 2.75rem;
+  background: var(--coffee);
+  color: #fffdfa;
+}
+
+.button-primary:hover:enabled {
+  background: #503a2a;
+}
+
+.button-secondary {
+  border-color: #b9ada1;
+  background: var(--paper);
+  color: var(--coffee);
+}
+
+.button-secondary:hover:enabled {
+  background: #efe7dc;
+}
+
+.workspace {
+  max-width: var(--content-width);
+  margin-inline: auto;
+  padding: clamp(2rem, 6vw, 4rem) clamp(1rem, 4vw, 2.5rem);
+}
+
+.orders-panel {
+  margin-top: 1.4rem;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 0.8rem;
+  background: var(--paper);
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+th, td {
+  padding: 0.9rem clamp(0.65rem, 2vw, 1.25rem);
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+th {
+  background: #f0e9df;
+  color: #53473d;
+  font-size: 0.82rem;
+}
+
+tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.po-number {
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.po-status {
+  display: inline-block;
+  padding: 0.25rem 0.55rem;
+  border-radius: 2rem;
+  background: #ece6de;
+  color: #51463a;
+  font-size: 0.8rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.po-status--submitted { background: #e3eaf6; color: #2e4d74; }
+.po-status--rejected { background: #f8e5e1; color: #8c352d; }
+.po-status--approved { background: #e1eee3; color: #285435; }
+
+.panel-message, .notice {
+  padding: 1.25rem;
+}
+
+.session-message, .panel-message {
+  color: var(--muted);
+}
+
+.notice {
+  display: grid;
+  justify-items: start;
+  gap: 0.75rem;
+  color: #7e3028;
+}
+
+.sign-in-card .notice {
+  padding: 0;
+  margin-top: 1rem;
+}
+
+.form-error {
+  padding: 0.65rem 0.75rem;
+  border: 1px solid #e7c3bc;
+  border-radius: 0.5rem;
+  background: #f9eae7;
+  color: #7e3028;
+  font-size: 0.9rem;
+}
+
+.logout-error {
+  margin-bottom: 1rem;
+}
